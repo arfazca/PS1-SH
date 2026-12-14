@@ -9,7 +9,13 @@ param(
     [Parameter(Mandatory)][string]$Exe,
     [Parameter(Mandatory)][string]$Log,
     [Parameter(Mandatory)][string]$Script,
-    [int]$MaxMinutes = 40
+    [int]$MaxMinutes = 40,
+    # Where the other copies live (tests point these at scratch folders)
+    [string]$ExecRoot = 'C:\TFS\MPTS2015\MPTS 2015 Development\24. Executables',
+    [string]$Dev1Bin = '\\dev1\MPTS\Prod\BIN2015',
+    [string]$Dev3Bin = '\\dev3\MPTS\Prod\BIN2015',
+    [string]$SigningRoot = '\\VICTL105\Signing\MPTS 2015 Development\24. Executables',
+    [switch]$NoTfsRename
 )
 $pwshExe = Join-Path $PSHOME 'pwsh.exe'
 if (-not (Test-Path $pwshExe)) {
@@ -24,6 +30,58 @@ $twScript = 'C:\Users\AHussain\.agents\skills\mpts\scripts\Assert-TicketWorkable
 if (Test-Path -LiteralPath $twScript) {
     $twOut = (& $pwshExe -NoProfile -File $twScript -Path $Exe -Action 'mvt run' 2>&1 | Out-String).Trim()
     if ($LASTEXITCODE -eq 1) { throw "run_mvt refused: $twOut" }
+}
+
+# Casing: the exe name must equal its AssemblyName character for character, on every copy mvt touches. A case-only difference is renamed here, out loud
+# (console and log, one line per copy); anything more than casing stops the run, and nothing is ever renamed quietly.
+function Get-DiskName([string]$p) { (Get-ChildItem -LiteralPath (Split-Path $p -Parent) -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -ieq (Split-Path $p -Leaf) } | Select-Object -First 1).Name }
+function Rename-CaseOnly([string]$p, [string]$newName) {
+    $dir = Split-Path $p -Parent; $tmp = "$newName.casing-$PID.tmp"
+    Rename-Item -LiteralPath $p -NewName $tmp -ErrorAction Stop
+    try { Rename-Item -LiteralPath (Join-Path $dir $tmp) -NewName $newName -ErrorAction Stop }
+    catch { Rename-Item -LiteralPath (Join-Path $dir $tmp) -NewName (Split-Path $p -Leaf) -ErrorAction SilentlyContinue; throw }
+}
+$casingLines = New-Object System.Collections.Generic.List[string]
+$asmName = $null; try { $asmName = [Reflection.AssemblyName]::GetAssemblyName($Exe).Name } catch { }
+if ($asmName) {
+    $wantFile = "$asmName.exe"
+    $exeDisk = Get-DiskName $Exe
+    if ($exeDisk -and [IO.Path]::GetFileNameWithoutExtension($exeDisk) -cne $asmName -and [IO.Path]::GetFileNameWithoutExtension($exeDisk) -ine $asmName) {
+        throw "run_mvt refused: $Exe is named '$exeDisk' but its AssemblyName is '$asmName'. More than casing differs, so nothing was renamed."
+    }
+    $dept = $asmName.Substring(0, [Math]::Min(2, $asmName.Length)).ToUpper()
+    $copies = [ordered]@{
+        'build output'   = $Exe
+        '24. Executables' = $(if (Test-Path -LiteralPath (Join-Path (Join-Path $ExecRoot $dept) $wantFile)) { Join-Path (Join-Path $ExecRoot $dept) $wantFile } else { Join-Path (Join-Path $ExecRoot 'ReportWrappers') $wantFile })
+        'dev1'           = Join-Path $Dev1Bin $wantFile
+        'dev3'           = Join-Path $Dev3Bin $wantFile
+        'signing share'  = Join-Path (Join-Path $SigningRoot $dept) $wantFile
+    }
+    foreach ($k in $copies.Keys) {
+        $p = $copies[$k]
+        $have = $null; try { $have = Get-DiskName $p } catch { }
+        if (-not $have -or $have -ceq $wantFile) { continue }
+        $newPath = Join-Path (Split-Path $p -Parent) $wantFile
+        if ($k -eq '24. Executables') {
+            # A tracked file: tf rename makes a pending rename; it is never done over another pending change
+            $tf = 'C:\Program Files\Microsoft Visual Studio\18\Professional\Common7\IDE\CommonExtensions\Microsoft\TeamFoundation\Team Explorer\TF.exe'
+            if ($NoTfsRename -or -not (Test-Path -LiteralPath $tf)) { $casingLines.Add("CASING NOT CHANGED [$k] ${have}: needs 'tf rename' to $wantFile (skipped$(if ($NoTfsRename) { ', -NoTfsRename' } else { ', tf.exe not found' }))"); continue }
+            $eap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+            $st = (& $tf status (Join-Path (Split-Path $p -Parent) $have) /format:detailed /noprompt 2>&1 | Out-String)
+            if ($st -match '(?m)^\s*Change\s*:') { $ErrorActionPreference = $eap; $casingLines.Add("CASING NOT CHANGED [$k] ${have}: it has another pending change, rename it after that is checked in"); continue }
+            $o = (& $tf rename (Join-Path (Split-Path $p -Parent) $have) $newPath /noprompt 2>&1 | Out-String); $rc = $LASTEXITCODE
+            $ErrorActionPreference = $eap
+            if ($rc -ne 0) { $casingLines.Add("CASING FAILED [$k] ${have} -> ${wantFile}: tf rename said: $($o.Trim())"); continue }
+            $casingLines.Add("CASING RENAME [$k] $have -> $wantFile (tf rename: pending rename, the check-in carries it)")
+        }
+        else {
+            try { Rename-CaseOnly $p $wantFile; $casingLines.Add("CASING RENAME [$k] $have -> $wantFile") }
+            catch { $casingLines.Add("CASING FAILED [$k] ${have} -> ${wantFile}: $($_.Exception.Message)") }
+        }
+    }
+    $exeNow = Join-Path (Split-Path $Exe -Parent) $wantFile
+    if ((Test-Path -LiteralPath $exeNow) -and $exeNow -cne $Exe) { $Exe = $exeNow }
+    foreach ($l in $casingLines) { Write-Host $l -ForegroundColor Yellow }
 }
 
 $logDir = Split-Path $Log -Parent
@@ -52,6 +110,7 @@ $out = $p.StandardOutput; $buf = New-Object char[] 4096
 $task = $out.ReadAsync($buf, 0, 4096)
 $deadline = [DateTime]::UtcNow.AddMinutes($MaxMinutes)
 "START $Exe $(Get-Date)" | Set-Content $Log
+foreach ($l in $casingLines) { Add-Content $Log $l }
 while (-not $p.HasExited -and [DateTime]::UtcNow -lt $deadline) {
   if ($task.Wait(1000)) {
     $n = $task.Result
