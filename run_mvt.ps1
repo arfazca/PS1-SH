@@ -19,6 +19,12 @@ if (-not (Test-Path $pwshExe)) {
 }
 if (-not (Test-Path $Script)) { throw "Script not found: $Script" }
 if (-not (Test-Path $Exe)) { throw "Exe not found: $Exe" }
+# Hands off a ticket that is with the BA or in Code Request: no mvt run, no deploy, no check-in for it.
+$twScript = 'C:\Users\AHussain\.agents\skills\mpts\scripts\Assert-TicketWorkable.ps1'
+if (Test-Path -LiteralPath $twScript) {
+    $twOut = (& $pwshExe -NoProfile -File $twScript -Path $Exe -Action 'mvt run' 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -eq 1) { throw "run_mvt refused: $twOut" }
+}
 
 $logDir = Split-Path $Log -Parent
 if ($logDir -and -not (Test-Path $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
